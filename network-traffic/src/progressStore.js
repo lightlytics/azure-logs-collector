@@ -73,6 +73,7 @@ class ProgressStore {
             partitionKey,
             rowKey,
             blobName,
+            createdOn: '',
             processedBlocks: 0,
             firstBlock: '',
             lastBlock: '',
@@ -104,6 +105,7 @@ class ProgressStore {
         const state =
           row.processedBlocks > 0 || row.firstBlock
             ? {
+                createdOn: row.createdOn,
                 processedBlocks: row.processedBlocks,
                 firstBlock: row.firstBlock,
                 lastBlock: row.lastBlock,
@@ -118,14 +120,20 @@ class ProgressStore {
   }
 
   // false when the progress was not saved: the lease expired and another
-  // invocation took the row, or the table could not be written
-  async commit(lease, blobName, { processedBlocks, firstBlock, lastBlock }) {
+  // invocation took the row, or the table could not be written (the lease
+  // is then released so the next invocation does not wait for it)
+  async commit(
+    lease,
+    blobName,
+    { createdOn, processedBlocks, firstBlock, lastBlock },
+  ) {
     try {
       await this.tableClient.updateEntity(
         {
           partitionKey: lease.partitionKey,
           rowKey: lease.rowKey,
           blobName,
+          createdOn,
           processedBlocks,
           firstBlock,
           lastBlock,
@@ -139,6 +147,7 @@ class ProgressStore {
     } catch (e) {
       if (e.statusCode !== 412) {
         console.warn(`could not save the progress of "${blobName}": ${e}`)
+        await this.release(lease)
       }
       return false
     }

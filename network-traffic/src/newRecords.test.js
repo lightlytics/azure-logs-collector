@@ -24,11 +24,14 @@ const vnetRecord = i => ({
   time: `2026-12-16T12:${String(i).padStart(2, '0')}:00.0000000Z`,
 })
 
+let blobsCreated = 0
+
 // A block blob as Azure Network Watcher writes it: opening block, one block
 // per record, closing block re-committed after every append.
 class FakeFlowLogBlob {
   constructor(blockPrefix = 'gen1') {
     this.blockPrefix = blockPrefix
+    this.createdOn = new Date(Date.UTC(2026, 11, 16, 12, 0, ++blobsCreated))
     this.blocks = [{ name: `${blockPrefix}-open`, data: '{"records":[' }]
     this.records = 0
     this.version = 0
@@ -59,6 +62,10 @@ class FakeFlowLogBlob {
 
   get content() {
     return Buffer.from(this.blocks.map(b => b.data).join(''))
+  }
+
+  async getProperties() {
+    return { createdOn: this.createdOn, etag: this.etag }
   }
 
   async getBlockList(type) {
@@ -173,6 +180,7 @@ test('first invocation sends every record already in the blob', async () => {
   expect(sent).toEqual(records)
   expect(table.row(BLOB)).toMatchObject({
     blobName: BLOB,
+    createdOn: blob.createdOn.toISOString(),
     processedBlocks: 6,
     firstBlock: 'gen1-open',
     lastBlock: 'gen1-4',
@@ -493,6 +501,43 @@ test('recreated blob with reused block ids (last saved block differs) is sent fr
   recreated.blocks[2].name = 'gen1-other'
   await expect(run({ blobClient: recreated })).resolves.toBe(3)
   expect(sent.slice(2)).toEqual([10, 11, 12].map(vnetRecord))
+})
+
+test('recreated blob keeping every block id is sent from the start', async () => {
+  const { blob, sent, run } = setup()
+  blob.append(vnetRecord(1), vnetRecord(2))
+  await run()
+
+  const recreated = new FakeFlowLogBlob('gen1').append(
+    vnetRecord(10),
+    vnetRecord(11),
+  )
+  expect(recreated.blocks.map(b => b.name)).toEqual(
+    blob.blocks.map(b => b.name),
+  )
+  await expect(run({ blobClient: recreated })).resolves.toBe(2)
+  expect(sent.slice(2)).toEqual([10, 11].map(vnetRecord))
+})
+
+test('progress write failure frees the lease and keeps the saved position', async () => {
+  const { blob, table, sent, run } = setup()
+  blob.append(vnetRecord(1))
+  await run()
+  blob.append(vnetRecord(2))
+  table.beforeUpdate = async entity => {
+    if (entity.processedBlocks === undefined || entity.leaseOwner) return
+    table.beforeUpdate = null
+    throw restError(503)
+  }
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+
+  await expect(run()).resolves.toBe(1)
+  expect(table.row(BLOB)).toMatchObject({ processedBlocks: 2, leaseOwner: '' })
+  warn.mockRestore()
+
+  // not blocked until the lease expiry; the unsaved record is sent again
+  await expect(run()).resolves.toBe(1)
+  expect(sent).toEqual([vnetRecord(1), vnetRecord(2), vnetRecord(2)])
 })
 
 describe('processBlob', () => {

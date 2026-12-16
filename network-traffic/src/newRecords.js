@@ -21,7 +21,8 @@ const isFlowLogLayout = blocks =>
   blocks[0].size === OPEN_BLOCK_SIZE &&
   blocks[blocks.length - 1].size === CLOSE_BLOCK_SIZE
 
-const isStale = (state, blocks, recordsEnd) =>
+const isStale = (state, createdOn, blocks, recordsEnd) =>
+  state.createdOn !== createdOn ||
   state.processedBlocks > recordsEnd ||
   state.firstBlock !== blocks[0].name ||
   state.lastBlock !== blocks[state.processedBlocks - 1]?.name
@@ -60,6 +61,9 @@ const postRecords = async (httpClient, records) => {
 // null when the blob kept changing between the block list and the download
 const readNewRecords = async (blobName, blobClient, state) => {
   for (let attempt = 0; ; attempt++) {
+    // a blob recreated with the same block ids is only told apart by this
+    const createdOn =
+      (await blobClient.getProperties()).createdOn?.toISOString() || ''
     const { committedBlocks, etag } = await blobClient.getBlockList('committed')
     const blocks = committedBlocks || []
     if (!isFlowLogLayout(blocks)) {
@@ -71,13 +75,14 @@ const readNewRecords = async (blobName, blobClient, state) => {
     // block 0 is the opening block; the closing block is never processed
     const recordsEnd = blocks.length - 1
     let from = Math.max(1, state?.processedBlocks || 0)
-    if (state && isStale(state, blocks, recordsEnd)) {
+    if (state && isStale(state, createdOn, blocks, recordsEnd)) {
       console.warn(
         `blob "${blobName}" was recreated or truncated (saved ${state.processedBlocks} blocks, now ${recordsEnd}), sending it from the start`,
       )
       from = 1
     }
     const progress = {
+      createdOn,
       processedBlocks: recordsEnd,
       firstBlock: blocks[0].name,
       lastBlock: blocks[recordsEnd - 1].name,
