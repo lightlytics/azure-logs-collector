@@ -5,11 +5,16 @@ const UdpVNet = require('../mocks/udp-vnet.json')
 const { ParseFlows } = require('./flows')
 const { flowLogsBatchProto } = require('./models/protobuf/proto')
 const {
+  processBlob,
   sendNewRecords,
   postRecords,
   UnexpectedLayoutError,
 } = require('./newRecords')
-const { ProgressStore, BlobBusyError } = require('./progressStore')
+const {
+  ProgressStore,
+  BlobBusyError,
+  ProgressStoreUnavailableError,
+} = require('./progressStore')
 
 const BLOB =
   'resourceId=/SUBSCRIPTIONS/S/y=2026/m=12/d=16/h=12/m=00/macAddress=00224871C205/PT1H.json'
@@ -28,6 +33,7 @@ class FakeFlowLogBlob {
     this.records = 0
     this.version = 0
     this.downloads = []
+    this.beforeDownload = null
     this._close()
   }
 
@@ -67,6 +73,7 @@ class FakeFlowLogBlob {
   }
 
   async downloadToBuffer(offset, count, options) {
+    if (this.beforeDownload) this.beforeDownload()
     if (options?.conditions?.ifMatch !== this.etag) {
       throw Object.assign(new Error('ConditionNotMet'), { statusCode: 412 })
     }
@@ -124,17 +131,20 @@ class FakeTable {
   }
 
   row(blobName) {
-    return this.rows.get(this._key('blob', encodeURIComponent(blobName)))
+    return this.rows.get(
+      this._key('2026-12-16', Buffer.from(blobName).toString('base64url')),
+    )
   }
 }
 
-const setup = () => {
+const setup = (storeOptions = {}) => {
   const blob = new FakeFlowLogBlob()
   const table = new FakeTable()
   const store = new ProgressStore(table, {
     leaseMs: 60 * 1000,
     maxWaitMs: 300,
     pollMs: 5,
+    ...storeOptions,
   })
   const sent = []
   const send = jest.fn(async records => {
@@ -165,9 +175,24 @@ test('first invocation sends every record already in the blob', async () => {
     blobName: BLOB,
     processedBlocks: 6,
     firstBlock: 'gen1-open',
-    blobEtag: blob.etag,
+    lastBlock: 'gen1-4',
     leaseOwner: '',
   })
+})
+
+test('rows are partitioned by the blob day, row keys have no %', async () => {
+  const { run, table } = setup()
+  const other = 'resourceId=/SUBSCRIPTIONS/S/odd name #1?/PT1H.json'
+
+  await run()
+  await run({ blobName: other })
+
+  const keys = [...table.rows.values()].map(r => [r.partitionKey, r.rowKey])
+  expect(keys).toEqual([
+    ['2026-12-16', Buffer.from(BLOB).toString('base64url')],
+    ['blob', Buffer.from(other).toString('base64url')],
+  ])
+  for (const [, rowKey] of keys) expect(rowKey).not.toMatch(/[%/\\#?]/)
 })
 
 test('next invocation sends only the blocks appended since, with one ranged read', async () => {
@@ -236,7 +261,7 @@ test('POST failure keeps the saved position and frees the lease', async () => {
 })
 
 test('concurrent invocations for the same blob never send a record twice', async () => {
-  const { blob, sent, send, run } = setup()
+  const { blob, table, sent, send, run } = setup({ maxWaitMs: 60 * 1000 })
   blob.append(vnetRecord(1), vnetRecord(2))
 
   let releaseFirst
@@ -254,8 +279,10 @@ test('concurrent invocations for the same blob never send a record twice', async
   await firstSendStarted
   // a record is appended while the first invocation is still posting
   blob.append(vnetRecord(3))
+  const reads = jest.spyOn(table, 'getEntity')
   const second = run()
-  await new Promise(r => setTimeout(r, 30))
+  // the second invocation found the lease held and is polling for it
+  while (reads.mock.calls.length < 2) await new Promise(setImmediate)
   expect(send).toHaveBeenCalledTimes(1)
   releaseFirst()
 
@@ -381,4 +408,219 @@ test('the batch posted for the new records equals the old full parse of those re
     expected.accountIdString,
     expected.logs.length,
   )
+})
+
+test('a block holding several records sends all of them', async () => {
+  const { blob, sent, run } = setup()
+  blob.append(vnetRecord(1))
+  blob.blocks[1].data += ',' + JSON.stringify(vnetRecord(2))
+
+  await expect(run()).resolves.toBe(2)
+  expect(sent).toEqual([vnetRecord(1), vnetRecord(2)])
+})
+
+test('a record split over two blocks is sent once, whole', async () => {
+  const { blob, sent, run } = setup()
+  const data = JSON.stringify(vnetRecord(1))
+  blob.blocks.splice(
+    1,
+    0,
+    { name: 'gen1-a', data: data.slice(0, 20) },
+    { name: 'gen1-b', data: data.slice(20) },
+  )
+
+  await expect(run()).resolves.toBe(1)
+  expect(sent).toEqual([vnetRecord(1)])
+})
+
+test('blob appended between the block list and the download: re-reads the list', async () => {
+  const { blob, sent, run, table } = setup()
+  blob.append(vnetRecord(1))
+  blob.beforeDownload = () => {
+    blob.beforeDownload = null
+    blob.append(vnetRecord(2))
+  }
+
+  await expect(run()).resolves.toBe(2)
+  expect(sent).toEqual([vnetRecord(1), vnetRecord(2)])
+  expect(table.row(BLOB).processedBlocks).toBe(3)
+})
+
+test('blob that keeps changing is left to its newer trigger, lease freed, nothing saved', async () => {
+  const { blob, send, run, table } = setup()
+  blob.append(vnetRecord(1))
+  blob.beforeDownload = () => blob.append(vnetRecord(9))
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+
+  await expect(run()).resolves.toBe(0)
+
+  expect(send).not.toHaveBeenCalled()
+  expect(table.row(BLOB)).toMatchObject({ processedBlocks: 0, leaseOwner: '' })
+  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/kept changing/))
+  warn.mockRestore()
+})
+
+test('lease lost mid-send: progress is not overwritten, the records may be sent again', async () => {
+  const { blob, table, sent, send, run } = setup()
+  blob.append(vnetRecord(1))
+  send.mockImplementationOnce(async records => {
+    // the lease expired and another invocation took the row
+    table._store({ ...table.row(BLOB), leaseOwner: 'other' })
+    sent.push(...records)
+  })
+
+  await expect(run()).resolves.toBe(1)
+  expect(table.row(BLOB)).toMatchObject({
+    processedBlocks: 0,
+    leaseOwner: 'other',
+  })
+
+  table._store({ ...table.row(BLOB), leaseUntil: new Date(0) })
+  await expect(run()).resolves.toBe(1)
+  expect(sent).toEqual([vnetRecord(1), vnetRecord(1)])
+})
+
+test('recreated blob with reused block ids (last saved block differs) is sent from the start', async () => {
+  const { blob, sent, run } = setup()
+  blob.append(vnetRecord(1), vnetRecord(2))
+  await run()
+
+  const recreated = new FakeFlowLogBlob('gen1').append(
+    vnetRecord(10),
+    vnetRecord(11),
+    vnetRecord(12),
+  )
+  recreated.blocks[2].name = 'gen1-other'
+  await expect(run({ blobClient: recreated })).resolves.toBe(3)
+  expect(sent.slice(2)).toEqual([10, 11, 12].map(vnetRecord))
+})
+
+describe('processBlob', () => {
+  let warn
+  let error
+  beforeEach(() => {
+    warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    error = jest.spyOn(console, 'error').mockImplementation(() => {})
+  })
+  afterEach(() => {
+    warn.mockRestore()
+    error.mockRestore()
+  })
+
+  const process = ({ blob, store, send }, overrides = {}) =>
+    processBlob({
+      blob: blob.content,
+      blobName: BLOB,
+      blobClient: blob,
+      progressStore: store,
+      owner: 'invocation',
+      send,
+      ...overrides,
+    })
+
+  test('sends only the new records', async () => {
+    const ctx = setup()
+    ctx.blob.append(vnetRecord(1))
+    await process(ctx)
+    ctx.blob.append(vnetRecord(2))
+    await process(ctx)
+
+    expect(ctx.sent).toEqual([vnetRecord(1), vnetRecord(2)])
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  test('unexpected layout: sends the whole blob without saving progress', async () => {
+    const ctx = setup()
+    const odd = new FakeFlowLogBlob()
+    odd.blocks = [{ name: 'only', data: JSON.stringify(VNet) }]
+
+    await process(ctx, {
+      blob: Buffer.from(JSON.stringify(VNet)),
+      blobClient: odd,
+    })
+
+    expect(ctx.sent).toEqual(VNet.records)
+    expect(ctx.table.row(BLOB)).toMatchObject({
+      processedBlocks: 0,
+      leaseOwner: '',
+    })
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /^unexpected flow-log blob layout.*sending whole blob/,
+      ),
+    )
+  })
+
+  test.each([
+    [
+      'network',
+      Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }),
+    ],
+    ['403', restError(403)],
+  ])(
+    'progress store unreachable (%s): sends the whole blob, as before',
+    async (_, failure) => {
+      const ctx = setup()
+      ctx.blob.append(vnetRecord(1), vnetRecord(2))
+      ctx.table.getEntity = async () => {
+        throw failure
+      }
+
+      await process(ctx)
+
+      expect(ctx.sent).toEqual([vnetRecord(1), vnetRecord(2)])
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringMatching(
+          /^progress store unavailable.*sending whole blob/,
+        ),
+      )
+      expect(error).not.toHaveBeenCalled()
+    },
+  )
+
+  test('table creation failure is reported as unavailable', async () => {
+    const ctx = setup()
+    ctx.table.createTable = async () => {
+      throw restError(403)
+    }
+
+    await expect(ctx.store.acquire(BLOB, 'x')).rejects.toBeInstanceOf(
+      ProgressStoreUnavailableError,
+    )
+  })
+
+  test('POST failure is rethrown for a retry', async () => {
+    const ctx = setup()
+    ctx.blob.append(vnetRecord(1))
+    const send = async () => {
+      throw new Error('503')
+    }
+
+    await expect(process(ctx, { send })).rejects.toThrow('503')
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/^failed to send/))
+  })
+
+  test('POST failure in the whole-blob fallback is rethrown too', async () => {
+    const ctx = setup()
+    ctx.blob.append(vnetRecord(1))
+    ctx.table.getEntity = async () => {
+      throw restError(403)
+    }
+    const send = async () => {
+      throw new Error('503')
+    }
+
+    await expect(process(ctx, { send })).rejects.toThrow('503')
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/^failed to send/))
+  })
+
+  test('busy blob is rethrown with a warning, not a send failure', async () => {
+    const ctx = setup({ maxWaitMs: 0 })
+    ctx.blob.append(vnetRecord(1))
+    await ctx.store.acquire(BLOB, 'someone-else')
+
+    await expect(process(ctx)).rejects.toBeInstanceOf(BlobBusyError)
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/will retry$/))
+    expect(error).not.toHaveBeenCalled()
+  })
 })

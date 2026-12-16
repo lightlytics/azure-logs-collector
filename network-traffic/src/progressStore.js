@@ -1,8 +1,17 @@
-const PARTITION_KEY = 'blob'
+const DEFAULT_PARTITION_KEY = 'blob'
 
 class BlobBusyError extends Error {}
 
+class ProgressStoreUnavailableError extends Error {}
+
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+const partitionKeyOf = blobName => {
+  const day = blobName.match(/\/y=(\d{4})\/m=(\d{2})\/d=(\d{2})\//)
+  return day ? `${day[1]}-${day[2]}-${day[3]}` : DEFAULT_PARTITION_KEY
+}
+
+const rowKeyOf = blobName => Buffer.from(blobName).toString('base64url')
 
 // One table row per flow-log blob: how many of its blocks were already sent,
 // plus a short lease so two invocations for the same blob never send the
@@ -19,18 +28,25 @@ class ProgressStore {
     this.tableReady = null
   }
 
-  async _get(rowKey) {
+  async _get(partitionKey, rowKey) {
     try {
-      return await this.tableClient.getEntity(PARTITION_KEY, rowKey)
+      return await this.tableClient.getEntity(partitionKey, rowKey)
     } catch (e) {
       if (e.statusCode === 404) return null
       throw e
     }
   }
 
-  // Resolves to { rowKey, etag, state } once this invocation holds the lease;
-  // state is the saved progress, or null for a blob seen for the first time.
   async acquire(blobName, owner) {
+    try {
+      return await this._acquire(blobName, owner)
+    } catch (e) {
+      if (e instanceof BlobBusyError) throw e
+      throw new ProgressStoreUnavailableError(`${e}`, { cause: e })
+    }
+  }
+
+  async _acquire(blobName, owner) {
     if (!this.tableReady) {
       this.tableReady = this.tableClient.createTable().catch(e => {
         this.tableReady = null
@@ -39,11 +55,12 @@ class ProgressStore {
     }
     await this.tableReady
 
-    const rowKey = encodeURIComponent(blobName)
+    const partitionKey = partitionKeyOf(blobName)
+    const rowKey = rowKeyOf(blobName)
     const deadline = Date.now() + this.maxWaitMs
     for (;;) {
       const now = Date.now()
-      const row = await this._get(rowKey)
+      const row = await this._get(partitionKey, rowKey)
       // a Date: the table service rejects untyped integers above Int32
       const lease = {
         leaseOwner: owner,
@@ -53,15 +70,15 @@ class ProgressStore {
       if (!row) {
         try {
           const res = await this.tableClient.createEntity({
-            partitionKey: PARTITION_KEY,
+            partitionKey,
             rowKey,
             blobName,
             processedBlocks: 0,
             firstBlock: '',
-            blobEtag: '',
+            lastBlock: '',
             ...lease,
           })
-          return { rowKey, etag: res.etag, state: null }
+          return { partitionKey, rowKey, etag: res.etag, state: null }
         } catch (e) {
           if (e.statusCode === 409) continue
           throw e
@@ -89,10 +106,10 @@ class ProgressStore {
             ? {
                 processedBlocks: row.processedBlocks,
                 firstBlock: row.firstBlock,
-                blobEtag: row.blobEtag,
+                lastBlock: row.lastBlock,
               }
             : null
-        return { rowKey, etag: res.etag, state }
+        return { partitionKey, rowKey, etag: res.etag, state }
       } catch (e) {
         if (e.statusCode === 412) continue
         throw e
@@ -100,18 +117,18 @@ class ProgressStore {
     }
   }
 
-  // Saves the new progress and frees the lease. Returns false when the lease
-  // expired and another invocation took the row in the meantime.
-  async commit(lease, blobName, { processedBlocks, firstBlock, blobEtag }) {
+  // false when the progress was not saved: the lease expired and another
+  // invocation took the row, or the table could not be written
+  async commit(lease, blobName, { processedBlocks, firstBlock, lastBlock }) {
     try {
       await this.tableClient.updateEntity(
         {
-          partitionKey: PARTITION_KEY,
+          partitionKey: lease.partitionKey,
           rowKey: lease.rowKey,
           blobName,
           processedBlocks,
           firstBlock,
-          blobEtag,
+          lastBlock,
           leaseOwner: '',
           leaseUntil: new Date(0),
         },
@@ -120,17 +137,18 @@ class ProgressStore {
       )
       return true
     } catch (e) {
-      if (e.statusCode === 412) return false
-      throw e
+      if (e.statusCode !== 412) {
+        console.warn(`could not save the progress of "${blobName}": ${e}`)
+      }
+      return false
     }
   }
 
-  // Frees the lease and keeps the saved progress as it was.
   async release(lease) {
     try {
       await this.tableClient.updateEntity(
         {
-          partitionKey: PARTITION_KEY,
+          partitionKey: lease.partitionKey,
           rowKey: lease.rowKey,
           leaseOwner: '',
           leaseUntil: new Date(0),
@@ -147,4 +165,5 @@ class ProgressStore {
 module.exports = {
   ProgressStore,
   BlobBusyError,
+  ProgressStoreUnavailableError,
 }

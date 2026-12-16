@@ -4,11 +4,7 @@ const { BlobServiceClient } = require('@azure/storage-blob')
 const { TableClient } = require('@azure/data-tables')
 const { RestClient } = require('../restClient')
 const { ProgressStore } = require('../progressStore')
-const {
-  sendNewRecords,
-  postRecords,
-  UnexpectedLayoutError,
-} = require('../newRecords')
+const { processBlob, postRecords } = require('../newRecords')
 
 const container = config.get('networkTrafficBlobContainer')
 const connectionString = process.env.AzureWebJobsStorage
@@ -17,10 +13,7 @@ const containerClient =
     container,
   )
 const progressStore = new ProgressStore(
-  TableClient.fromConnectionString(
-    connectionString,
-    config.get('progressTableName'),
-  ),
+  TableClient.fromConnectionString(connectionString, 'networktrafficprogress'),
 )
 
 app.storageBlob('networkTrafficCollector', {
@@ -39,25 +32,13 @@ app.storageBlob('networkTrafficCollector', {
       )
     }
 
-    try {
-      const sent = await sendNewRecords({
-        blobName,
-        blobClient: containerClient.getBlockBlobClient(blobName),
-        progressStore,
-        owner: context.invocationId,
-        send,
-      })
-      if (!sent) console.log(`no new records in "${blobName}"`)
-    } catch (err) {
-      if (!(err instanceof UnexpectedLayoutError)) {
-        console.error(`failed to send "${blobName}", will retry: ${err}`)
-        throw err
-      }
-      console.warn(
-        `unexpected flow-log blob layout in "${blobName}" (${err.message}), sending the whole blob`,
-      )
-      const { records } = JSON.parse(blob.toString())
-      if (records?.length) await send(records)
-    }
+    await processBlob({
+      blob,
+      blobName,
+      blobClient: containerClient.getBlockBlobClient(blobName),
+      progressStore,
+      owner: context.invocationId,
+      send,
+    })
   },
 })

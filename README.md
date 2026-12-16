@@ -13,6 +13,8 @@ able to collect Flow logs from:
 - [Network Security Group (NSG)](https://learn.microsoft.com/en-us/azure/network-watcher/network-watcher-nsg-flow-logging-overview)
 - [Virtual Network (VNET)](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-overview)
 
+Flow-log blobs are appended to all hour long, so the function sends only the records appended since its last run. It keeps that position in the `networktrafficprogress` table of the same storage account, so it needs access to the account's **Table** endpoint (`<account>.table.core.windows.net`) as well as the Blob endpoint. If the Table endpoint can't be reached (firewall, private endpoint, permissions), the function falls back to sending the whole blob on every trigger, as versions before 1.0.6 did: records are sent more than once, none are lost.
+
 [<img src="https://aka.ms/deploytoazurebutton" alt="Deploy to Azure">](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Flightlytics%2Fazure-logs-collector%2Fmain%2Fnetwork_logs_arm_template.json)
 
 ### Azure Storage analytics logging
