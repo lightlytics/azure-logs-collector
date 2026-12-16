@@ -1,43 +1,63 @@
 const { app } = require('@azure/functions')
-const zlib = require('zlib')
 const config = require('config')
+const { BlobServiceClient } = require('@azure/storage-blob')
+const { TableClient } = require('@azure/data-tables')
 const { RestClient } = require('../restClient')
-const { ParseFlows } = require('../flows')
-const { flowLogsBatchProto } = require('../models/protobuf/proto')
+const { ProgressStore } = require('../progressStore')
+const {
+  sendNewRecords,
+  postRecords,
+  UnexpectedLayoutError,
+} = require('../newRecords')
+
+const container = config.get('networkTrafficBlobContainer')
+const connectionString = process.env.AzureWebJobsStorage
+const containerClient =
+  BlobServiceClient.fromConnectionString(connectionString).getContainerClient(
+    container,
+  )
+const progressStore = new ProgressStore(
+  TableClient.fromConnectionString(
+    connectionString,
+    config.get('progressTableName'),
+  ),
+)
 
 app.storageBlob('networkTrafficCollector', {
-  path: `${config.get('networkTrafficBlobContainer')}/{name}`,
+  path: `${container}/{name}`,
   connection: 'AzureWebJobsStorage',
   handler: async (blob, context) => {
-    console.log(`blob: "${context.triggerMetadata.name}"`)
+    const blobName = context.triggerMetadata.name
+    console.log(`blob: "${blobName}"`)
     const httpClient = new RestClient({ apiPath: 'collection/flowlogs' })
 
-    const content = JSON.parse(blob.toString())
-    const flowsBatch = ParseFlows(content)
-
-    const err = flowLogsBatchProto.verify(flowsBatch)
-    if (err) {
-      console.error(`Error with the proto format: `, err)
-    }
-
-    const msg = flowLogsBatchProto.create(flowsBatch)
-
-    const protoBatch = Buffer.from(
-      zlib.gzipSync(Buffer.from(flowLogsBatchProto.encode(msg).finish())),
-    ).toString('base64')
-
-    try {
-      const response = await httpClient.postFlowLogsBatch(
-        protoBatch,
-        flowsBatch.accountIdString,
-        flowsBatch.logs.length,
-      )
+    const send = async records => {
+      const { response, flowCount } = await postRecords(httpClient, records)
       context.log(
-        `Sent ${flowsBatch.logs.length} flow records and got: `,
+        `Sent ${records.length} records (${flowCount} flow records) of "${blobName}" and got: `,
         response,
       )
+    }
+
+    try {
+      const sent = await sendNewRecords({
+        blobName,
+        blobClient: containerClient.getBlockBlobClient(blobName),
+        progressStore,
+        owner: context.invocationId,
+        send,
+      })
+      if (!sent) console.log(`no new records in "${blobName}"`)
     } catch (err) {
-      console.error(err)
+      if (!(err instanceof UnexpectedLayoutError)) {
+        console.error(`failed to send "${blobName}", will retry: ${err}`)
+        throw err
+      }
+      console.warn(
+        `unexpected flow-log blob layout in "${blobName}" (${err.message}), sending the whole blob`,
+      )
+      const { records } = JSON.parse(blob.toString())
+      if (records?.length) await send(records)
     }
   },
 })

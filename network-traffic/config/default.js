@@ -9,6 +9,9 @@ module.exports = {
   streamSecurityTokenHeader: 'X-Lightlytics-Token',
   isLocalMode,
   networkTrafficBlobContainer: process.env.NETWORK_TRAFFIC_CONTAINER,
+  // per-blob send progress, in the AzureWebJobsStorage account
+  progressTableName:
+    process.env.NETWORK_TRAFFIC_PROGRESS_TABLE || 'networktrafficprogress',
   // set by jest
   isTestMode: process.env.NODE_ENV === 'test',
 }
