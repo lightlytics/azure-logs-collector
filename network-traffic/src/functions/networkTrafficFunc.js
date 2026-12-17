@@ -10,7 +10,6 @@ const container = config.get('networkTrafficBlobContainer')
 const blobService = BlobServiceClient.fromConnectionString(
   process.env.AzureWebJobsStorage,
 )
-const containerClient = blobService.getContainerClient(container)
 const progressContainerClient = blobService.getContainerClient(
   config.get('networkTrafficProgressContainer'),
 )
@@ -36,7 +35,6 @@ app.storageBlob('networkTrafficCollector', {
       blob,
       blobCreatedOn: context.triggerMetadata.properties?.createdOn,
       blobName,
-      blobClient: containerClient.getBlockBlobClient(blobName),
       progressStore,
       send,
     })

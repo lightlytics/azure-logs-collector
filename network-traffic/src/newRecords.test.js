@@ -42,8 +42,8 @@ class FakeFlowLogBlob {
     return Buffer.from(JSON.stringify({ records: this.records }))
   }
 
-  async getProperties() {
-    return { createdOn: this.createdOn }
+  get createdOnIso() {
+    return this.createdOn.toISOString()
   }
 }
 
@@ -150,8 +150,8 @@ class FakeContainer {
     }
   }
 
-  progress(blobName) {
-    const blob = this.blobs.get(progressBlobNameOf(blobName))
+  progress(flowLog) {
+    const blob = this.blobs.get(progressBlobNameOf(BLOB, flowLog.createdOnIso))
     return (
       blob && {
         ...JSON.parse(blob.body.toString()),
@@ -176,8 +176,8 @@ const setup = (storeOptions = {}) => {
   const run = (overrides = {}) =>
     sendNewRecords({
       blob: blob.content,
+      blobCreatedOn: blob.createdOn,
       blobName: BLOB,
-      blobClient: blob,
       progressStore: store,
       send,
       ...overrides,
@@ -193,11 +193,7 @@ test('first invocation sends every record already in the blob', async () => {
   await expect(run()).resolves.toBe(5)
 
   expect(sent).toEqual(records)
-  expect(container.progress(BLOB)).toEqual({
-    count: 5,
-    createdOn: blob.createdOn.toISOString(),
-    leased: false,
-  })
+  expect(container.progress(blob)).toEqual({ count: 5, leased: false })
 })
 
 test('next invocation sends only the records appended since', async () => {
@@ -210,7 +206,7 @@ test('next invocation sends only the records appended since', async () => {
   await expect(run()).resolves.toBe(2)
 
   expect(sent).toEqual([vnetRecord(4), vnetRecord(5)])
-  expect(container.progress(BLOB).count).toBe(5)
+  expect(container.progress(blob).count).toBe(5)
 })
 
 test('a blob with no new record sends nothing and frees the lease', async () => {
@@ -222,7 +218,7 @@ test('a blob with no new record sends nothing and frees the lease', async () => 
   await expect(run()).resolves.toBe(0)
 
   expect(send).not.toHaveBeenCalled()
-  expect(container.progress(BLOB)).toMatchObject({ count: 1, leased: false })
+  expect(container.progress(blob)).toMatchObject({ count: 1, leased: false })
 })
 
 test('an empty blob sends nothing', async () => {
@@ -239,7 +235,7 @@ test('POST failure keeps the saved position and frees the lease', async () => {
   send.mockRejectedValueOnce(new Error('api down'))
 
   await expect(run()).rejects.toThrow('api down')
-  expect(container.progress(BLOB)).toMatchObject({ count: 1, leased: false })
+  expect(container.progress(blob)).toMatchObject({ count: 1, leased: false })
 
   sent.length = 0
   await expect(run()).resolves.toBe(2)
@@ -271,10 +267,10 @@ test('an older trigger arriving after a newer one sends nothing and keeps the co
   await expect(run({ blob: older })).resolves.toBe(0)
 
   expect(sent).toEqual([])
-  expect(container.progress(BLOB).count).toBe(3)
+  expect(container.progress(blob).count).toBe(3)
 })
 
-test('recreated blob (new creation time) is sent from the start', async () => {
+test('recreated blob (new creation time) has its own position', async () => {
   const { blob, sent, run, container } = setup()
   blob.append(...[1, 2, 3].map(vnetRecord))
   await run()
@@ -282,20 +278,44 @@ test('recreated blob (new creation time) is sent from the start', async () => {
 
   const recreated = new FakeFlowLogBlob().append(vnetRecord(9))
   await expect(
-    run({ blob: recreated.content, blobClient: recreated }),
+    run({ blob: recreated.content, blobCreatedOn: recreated.createdOn }),
   ).resolves.toBe(1)
 
   expect(sent).toEqual([vnetRecord(9)])
-  expect(container.progress(BLOB)).toMatchObject({
-    count: 1,
-    createdOn: recreated.createdOn.toISOString(),
-  })
+  expect(container.progress(recreated).count).toBe(1)
+  expect(container.progress(blob).count).toBe(3)
+})
+
+test('a delayed trigger of the previous generation does not touch the new one', async () => {
+  const { blob, sent, run, container } = setup()
+  blob.append(vnetRecord(1), vnetRecord(2))
+  const oldContent = blob.content
+  await run()
+  const recreated = new FakeFlowLogBlob().append(vnetRecord(9))
+  await run({ blob: recreated.content, blobCreatedOn: recreated.createdOn })
+  sent.length = 0
+
+  await expect(run({ blob: oldContent })).resolves.toBe(0)
+
+  expect(sent).toEqual([])
+  expect(container.progress(recreated).count).toBe(1)
+})
+
+test('without a creation time the blob name alone keys the position', async () => {
+  const { blob, sent, run } = setup()
+  blob.append(vnetRecord(1))
+  await run({ blobCreatedOn: undefined })
+  blob.append(vnetRecord(2))
+  sent.length = 0
+
+  await expect(run({ blobCreatedOn: undefined })).resolves.toBe(1)
+  expect(sent).toEqual([vnetRecord(2)])
 })
 
 test('a lease held by a live invocation makes a waiter give up after maxWait', async () => {
   const { blob, run, store, send } = setup()
   blob.append(vnetRecord(1))
-  const held = await store.acquire(BLOB)
+  const held = await store.acquire(BLOB, blob.createdOnIso)
 
   await expect(run()).rejects.toThrow(BlobBusyError)
   expect(send).not.toHaveBeenCalled()
@@ -308,21 +328,23 @@ test('lease lost mid-send: progress is not overwritten, the records may be sent 
   await run()
   blob.append(vnetRecord(2))
   send.mockImplementationOnce(async () => {
-    const progress = container.blobs.get(progressBlobNameOf(BLOB))
+    const progress = container.blobs.get(
+      progressBlobNameOf(BLOB, blob.createdOnIso),
+    )
     progress.lease = { id: 'someone-else', until: Date.now() + 60 * 1000 }
   })
   const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
 
   await expect(run()).resolves.toBe(1)
 
-  expect(container.progress(BLOB).count).toBe(1)
+  expect(container.progress(blob).count).toBe(1)
   expect(warn).toHaveBeenCalledWith(
     expect.stringContaining('records 1-1 may be sent again'),
   )
   warn.mockRestore()
 })
 
-test('progress write failure frees the lease and keeps the saved position', async () => {
+test('progress write failure is thrown, frees the lease and keeps the saved position', async () => {
   const { blob, run, container } = setup()
   blob.append(vnetRecord(1))
   await run()
@@ -330,13 +352,29 @@ test('progress write failure frees the lease and keeps the saved position', asyn
   container.beforeUpload = async (_name, body) => {
     if (body !== '{}') throw restError(503)
   }
-  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
 
-  await expect(run()).resolves.toBe(1)
+  await expect(run()).rejects.toThrow('status 503')
 
   container.beforeUpload = null
-  expect(container.progress(BLOB)).toMatchObject({ count: 1, leased: false })
-  warn.mockRestore()
+  expect(container.progress(blob)).toMatchObject({ count: 1, leased: false })
+})
+
+test('a lease lost before the send fails the invocation without sending', async () => {
+  const { blob, run, send, store, container } = setup()
+  blob.append(vnetRecord(1))
+  const realAcquire = store.acquire.bind(store)
+  jest.spyOn(store, 'acquire').mockImplementation(async (...args) => {
+    const lease = await realAcquire(...args)
+    lease.leaseClient.renewLease = async () => {
+      throw restError(409)
+    }
+    return lease
+  })
+
+  await expect(run()).rejects.toThrow('status 409')
+
+  expect(send).not.toHaveBeenCalled()
+  expect(container.progress(blob).leased).toBe(false)
 })
 
 test('the progress container is created once', async () => {
@@ -390,14 +428,18 @@ test('the batch posted for the new records equals the old full parse of those re
 })
 
 test('progress blobs are grouped by the flow-log hour under an opaque name', () => {
-  expect(progressBlobNameOf(BLOB)).toMatch(
+  const t = '2026-12-16T12:00:01.000Z'
+  expect(progressBlobNameOf(BLOB, t)).toMatch(
     /^h=2026-12-16T12\/[0-9a-f]{64}\.json$/,
   )
-  expect(progressBlobNameOf('some/other/path.json')).toMatch(
+  expect(progressBlobNameOf(BLOB, t)).not.toBe(
+    progressBlobNameOf(BLOB, '2026-12-16T12:30:00.000Z'),
+  )
+  expect(progressBlobNameOf('some/other/path.json', t)).toMatch(
     /^unknown\/[0-9a-f]{64}\.json$/,
   )
   expect(
-    progressBlobNameOf('../../insights-logs-x/a/y=2026/m=12/d=16/h=12/x'),
+    progressBlobNameOf('../../insights-logs-x/a/y=2026/m=12/d=16/h=12/x', t),
   ).toMatch(/^h=2026-12-16T12\/[0-9a-f]{64}\.json$/)
 })
 
@@ -405,30 +447,15 @@ test('an unusable saved progress is treated as none and rewritten', async () => 
   for (const body of ['null', '{"count":-3}', '{"count":1.5}', '[]']) {
     const { blob, sent, run, container } = setup()
     blob.append(vnetRecord(1), vnetRecord(2))
-    container.blobs.set(progressBlobNameOf(BLOB), {
+    container.blobs.set(progressBlobNameOf(BLOB, blob.createdOnIso), {
       body: Buffer.from(body),
       lastModified: new Date(),
     })
 
     await expect(run()).resolves.toBe(2)
     expect(sent).toEqual([vnetRecord(1), vnetRecord(2)])
-    expect(container.progress(BLOB).count).toBe(2)
+    expect(container.progress(blob).count).toBe(2)
   }
-})
-
-test("the trigger's creation time is used, not a later read of the blob", async () => {
-  const { blob, sent, run, container } = setup()
-  blob.append(vnetRecord(1), vnetRecord(2))
-  const triggerCreatedOn = blob.createdOn.toISOString()
-  const getProperties = jest.spyOn(blob, 'getProperties')
-  // the blob was recreated after the trigger read it
-  blob.createdOn = new Date(Date.UTC(2026, 11, 16, 12, 30))
-
-  await expect(run({ blobCreatedOn: triggerCreatedOn })).resolves.toBe(2)
-
-  expect(getProperties).not.toHaveBeenCalled()
-  expect(sent).toHaveLength(2)
-  expect(container.progress(BLOB).createdOn).toBe(triggerCreatedOn)
 })
 
 test('the lease is renewed right before a send', async () => {
@@ -455,7 +482,7 @@ test('the renew timer is cleared on every path', async () => {
   container.beforeUpload = async (_name, body) => {
     if (body !== '{}') throw restError(503)
   }
-  await run() // progress write failure
+  await expect(run()).rejects.toThrow('status 503') // progress write failure
 
   const created = set.mock.results.map(r => r.value)
   const cleared = clear.mock.calls.map(c => c[0])
@@ -496,8 +523,8 @@ describe('processBlob', () => {
     await expect(
       processBlob({
         blob: blob.content,
+        blobCreatedOn: blob.createdOn,
         blobName: BLOB,
-        blobClient: blob,
         progressStore: store,
         send,
       }),

@@ -9,11 +9,15 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 // Flow-log paths carry their hour (.../y=2026/m=12/d=17/h=14/...), so progress
 // blobs are grouped by it and whole hours can be deleted once they are over.
-// The name itself is a hash: a flow-log name can never address another blob.
-const progressBlobNameOf = blobName => {
+// The name is a hash of the blob and its creation time: one position per
+// blob generation, and a flow-log name can never address another blob.
+const progressBlobNameOf = (blobName, createdOn) => {
   const h = blobName.match(/\/y=(\d{4})\/m=(\d{2})\/d=(\d{2})\/h=(\d{2})\//)
   const hour = h ? `h=${h[1]}-${h[2]}-${h[3]}T${h[4]}` : UNKNOWN_HOUR
-  const id = crypto.createHash('sha256').update(blobName).digest('hex')
+  const id = crypto
+    .createHash('sha256')
+    .update(`${blobName}\n${createdOn}`)
+    .digest('hex')
   return `${hour}/${id}.json`
 }
 
@@ -53,9 +57,9 @@ class ProgressStore {
     }
   }
 
-  async acquire(blobName) {
+  async acquire(blobName, createdOn) {
     const blobClient = this.containerClient.getBlockBlobClient(
-      progressBlobNameOf(blobName),
+      progressBlobNameOf(blobName, createdOn),
     )
     const leaseClient = blobClient.getBlobLeaseClient()
     const deadline = Date.now() + this.maxWaitMs
@@ -99,8 +103,8 @@ class ProgressStore {
     }
   }
 
-  // false when the progress could not be saved (the lease was lost)
-  async commit(lease, blobName, state) {
+  // false when the lease was lost; any other write error is thrown
+  async commit(lease, state) {
     const body = JSON.stringify(state)
     try {
       await lease.blobClient.upload(body, Buffer.byteLength(body), {
@@ -108,8 +112,8 @@ class ProgressStore {
       })
       return true
     } catch (e) {
-      console.warn(`could not save the progress of "${blobName}": ${e}`)
-      return false
+      if (e.statusCode === 412) return false
+      throw e
     } finally {
       await this.release(lease)
     }

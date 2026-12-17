@@ -27,47 +27,36 @@ const postRecords = async (httpClient, records) => {
 
 // https://learn.microsoft.com/en-us/azure/network-watcher/flow-logs-read
 // Azure only appends records to a PT1H.json during its hour, so the first
-// `count` records of the blob are the ones already sent.
+// `count` records of the blob are the ones already sent. `blobCreatedOn` is
+// the trigger's own read: it always belongs to the content being sent.
 const sendNewRecords = async ({
   blob,
   blobCreatedOn,
   blobName,
-  blobClient,
   progressStore,
   send,
 }) => {
   const records = JSON.parse(blob.toString()).records || []
-  // the trigger's own read, so content and creation time are one blob version
-  const created = blobCreatedOn || (await blobClient.getProperties()).createdOn
-  const createdOn = created ? new Date(created).toISOString() : ''
+  const createdOn = blobCreatedOn ? new Date(blobCreatedOn).toISOString() : ''
 
-  const lease = await progressStore.acquire(blobName)
-  let from
+  const lease = await progressStore.acquire(blobName, createdOn)
+  const from = lease.state?.count ?? 0
   try {
-    const saved = lease.state
-    from = saved && saved.createdOn === createdOn ? saved.count : 0
-    if (saved && from === 0 && saved.count > 0) {
-      console.warn(
-        `blob "${blobName}" was recreated (saved ${saved.count} records), sending it from the start`,
-      )
-    }
     if (records.length <= from) {
       console.log(`no new records in "${blobName}"`)
       await progressStore.release(lease)
       return 0
     }
-    // a big first send parses and gzips synchronously, starving the timer
-    await progressStore.renew(lease, blobName)
+    // a big first send parses and gzips synchronously, starving the timer;
+    // a lost lease fails here, before anything is sent
+    await lease.leaseClient.renewLease()
     await send(records.slice(from))
   } catch (e) {
     await progressStore.release(lease)
     throw e
   }
 
-  const saved = await progressStore.commit(lease, blobName, {
-    count: records.length,
-    createdOn,
-  })
+  const saved = await progressStore.commit(lease, { count: records.length })
   if (!saved) {
     console.warn(
       `blob "${blobName}": progress not saved, records ${from}-${records.length - 1} may be sent again`,
