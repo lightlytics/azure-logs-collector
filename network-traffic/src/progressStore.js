@@ -1,3 +1,5 @@
+const crypto = require('crypto')
+
 const LEASE_SECONDS = 60
 const UNKNOWN_HOUR = 'unknown'
 
@@ -7,13 +9,16 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 // Flow-log paths carry their hour (.../y=2026/m=12/d=17/h=14/...), so progress
 // blobs are grouped by it and whole hours can be deleted once they are over.
-const hourPrefixOf = blobName => {
+// The name itself is a hash: a flow-log name can never address another blob.
+const progressBlobNameOf = blobName => {
   const h = blobName.match(/\/y=(\d{4})\/m=(\d{2})\/d=(\d{2})\/h=(\d{2})\//)
-  return h ? `h=${h[1]}-${h[2]}-${h[3]}T${h[4]}` : UNKNOWN_HOUR
+  const hour = h ? `h=${h[1]}-${h[2]}-${h[3]}T${h[4]}` : UNKNOWN_HOUR
+  const id = crypto.createHash('sha256').update(blobName).digest('hex')
+  return `${hour}/${id}.json`
 }
 
-const progressBlobNameOf = blobName =>
-  `${hourPrefixOf(blobName)}/${blobName}.json`
+const validState = saved =>
+  saved && Number.isSafeInteger(saved.count) && saved.count >= 0 ? saved : null
 
 // One small blob per flow-log blob: how many of its records were already sent.
 // A blob lease on it keeps two invocations of the same flow-log blob from
@@ -30,7 +35,7 @@ class ProgressStore {
     this.containerReady = null
   }
 
-  async _ensureContainer() {
+  async _create(blobClient) {
     if (!this.containerReady) {
       this.containerReady = this.containerClient
         .createIfNotExists()
@@ -40,23 +45,18 @@ class ProgressStore {
         })
     }
     await this.containerReady
-  }
-
-  async _ensureBlob(blobClient) {
     try {
       await blobClient.upload('{}', 2, { conditions: { ifNoneMatch: '*' } })
     } catch (e) {
+      // created (and possibly leased) by a concurrent invocation
       if (e.statusCode !== 409 && e.statusCode !== 412) throw e
     }
   }
 
   async acquire(blobName) {
-    await this._ensureContainer()
     const blobClient = this.containerClient.getBlockBlobClient(
       progressBlobNameOf(blobName),
     )
-    await this._ensureBlob(blobClient)
-
     const leaseClient = blobClient.getBlobLeaseClient()
     const deadline = Date.now() + this.maxWaitMs
     for (;;) {
@@ -64,6 +64,10 @@ class ProgressStore {
         await leaseClient.acquireLease(LEASE_SECONDS)
         break
       } catch (e) {
+        if (e.statusCode === 404) {
+          await this._create(blobClient)
+          continue
+        }
         if (e.statusCode !== 409) throw e
         if (Date.now() >= deadline) {
           throw new BlobBusyError(
@@ -74,23 +78,24 @@ class ProgressStore {
       }
     }
 
-    const renew = setInterval(
-      () =>
-        leaseClient
-          .renewLease()
-          .catch(e =>
-            console.warn(`could not renew the lease of "${blobName}": ${e}`),
-          ),
-      this.renewMs,
-    )
-    const lease = { blobClient, leaseClient, renew }
+    const lease = { blobClient, leaseClient }
+    lease.renew = setInterval(() => this.renew(lease, blobName), this.renewMs)
     try {
-      const saved = JSON.parse((await blobClient.downloadToBuffer()).toString())
-      lease.state = Number.isInteger(saved.count) ? saved : null
+      lease.state = validState(
+        JSON.parse((await blobClient.downloadToBuffer()).toString()),
+      )
       return lease
     } catch (e) {
       await this.release(lease)
       throw e
+    }
+  }
+
+  async renew(lease, blobName) {
+    try {
+      await lease.leaseClient.renewLease()
+    } catch (e) {
+      console.warn(`could not renew the lease of "${blobName}": ${e}`)
     }
   }
 
@@ -123,7 +128,6 @@ class ProgressStore {
 module.exports = {
   ProgressStore,
   BlobBusyError,
-  hourPrefixOf,
   progressBlobNameOf,
   UNKNOWN_HOUR,
 }

@@ -30,14 +30,16 @@ const postRecords = async (httpClient, records) => {
 // `count` records of the blob are the ones already sent.
 const sendNewRecords = async ({
   blob,
+  blobCreatedOn,
   blobName,
   blobClient,
   progressStore,
   send,
 }) => {
   const records = JSON.parse(blob.toString()).records || []
-  const createdOn =
-    (await blobClient.getProperties()).createdOn?.toISOString() || ''
+  // the trigger's own read, so content and creation time are one blob version
+  const created = blobCreatedOn || (await blobClient.getProperties()).createdOn
+  const createdOn = created ? new Date(created).toISOString() : ''
 
   const lease = await progressStore.acquire(blobName)
   let from
@@ -54,6 +56,8 @@ const sendNewRecords = async ({
       await progressStore.release(lease)
       return 0
     }
+    // a big first send parses and gzips synchronously, starving the timer
+    await progressStore.renew(lease, blobName)
     await send(records.slice(from))
   } catch (e) {
     await progressStore.release(lease)

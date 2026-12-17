@@ -8,7 +8,6 @@ const { processBlob, sendNewRecords, postRecords } = require('./newRecords')
 const {
   ProgressStore,
   BlobBusyError,
-  hourPrefixOf,
   progressBlobNameOf,
 } = require('./progressStore')
 const { cleanupProgress } = require('./progressCleanup')
@@ -55,6 +54,7 @@ class FakeContainer {
     this.blobs = new Map()
     this.created = 0
     this.leases = 0
+    this.renews = 0
     this.beforeUpload = null
   }
 
@@ -112,7 +112,9 @@ class FakeContainer {
               until: Date.now() + seconds * 1000,
             }
           },
-          async renewLease() {},
+          async renewLease() {
+            container.renews += 1
+          },
           async releaseLease() {
             const current = container.blobs.get(name)
             if (current?.lease?.id === lease.leaseId) current.lease = null
@@ -131,9 +133,12 @@ class FakeContainer {
   }
 
   async *listBlobsByHierarchy(delimiter) {
-    const prefixes = new Set(
-      [...this.blobs.keys()].map(n => n.slice(0, n.indexOf(delimiter) + 1)),
-    )
+    const prefixes = new Set()
+    for (const name of this.blobs.keys()) {
+      const i = name.indexOf(delimiter)
+      if (i < 0) yield { kind: 'blob', name }
+      else prefixes.add(name.slice(0, i + 1))
+    }
     for (const name of prefixes) yield { kind: 'prefix', name }
   }
 
@@ -384,10 +389,101 @@ test('the batch posted for the new records equals the old full parse of those re
   )
 })
 
-test('progress blobs are grouped by the flow-log hour', () => {
-  expect(hourPrefixOf(BLOB)).toBe('h=2026-12-16T12')
-  expect(progressBlobNameOf(BLOB)).toBe(`h=2026-12-16T12/${BLOB}.json`)
-  expect(hourPrefixOf('some/other/path.json')).toBe('unknown')
+test('progress blobs are grouped by the flow-log hour under an opaque name', () => {
+  expect(progressBlobNameOf(BLOB)).toMatch(
+    /^h=2026-12-16T12\/[0-9a-f]{64}\.json$/,
+  )
+  expect(progressBlobNameOf('some/other/path.json')).toMatch(
+    /^unknown\/[0-9a-f]{64}\.json$/,
+  )
+  expect(
+    progressBlobNameOf('../../insights-logs-x/a/y=2026/m=12/d=16/h=12/x'),
+  ).toMatch(/^h=2026-12-16T12\/[0-9a-f]{64}\.json$/)
+})
+
+test('an unusable saved progress is treated as none and rewritten', async () => {
+  for (const body of ['null', '{"count":-3}', '{"count":1.5}', '[]']) {
+    const { blob, sent, run, container } = setup()
+    blob.append(vnetRecord(1), vnetRecord(2))
+    container.blobs.set(progressBlobNameOf(BLOB), {
+      body: Buffer.from(body),
+      lastModified: new Date(),
+    })
+
+    await expect(run()).resolves.toBe(2)
+    expect(sent).toEqual([vnetRecord(1), vnetRecord(2)])
+    expect(container.progress(BLOB).count).toBe(2)
+  }
+})
+
+test("the trigger's creation time is used, not a later read of the blob", async () => {
+  const { blob, sent, run, container } = setup()
+  blob.append(vnetRecord(1), vnetRecord(2))
+  const triggerCreatedOn = blob.createdOn.toISOString()
+  const getProperties = jest.spyOn(blob, 'getProperties')
+  // the blob was recreated after the trigger read it
+  blob.createdOn = new Date(Date.UTC(2026, 11, 16, 12, 30))
+
+  await expect(run({ blobCreatedOn: triggerCreatedOn })).resolves.toBe(2)
+
+  expect(getProperties).not.toHaveBeenCalled()
+  expect(sent).toHaveLength(2)
+  expect(container.progress(BLOB).createdOn).toBe(triggerCreatedOn)
+})
+
+test('the lease is renewed right before a send', async () => {
+  const { blob, run, container, send } = setup()
+  blob.append(vnetRecord(1))
+  send.mockImplementation(async () => {
+    expect(container.renews).toBe(1)
+  })
+  await run()
+  expect(send).toHaveBeenCalledTimes(1)
+})
+
+test('the renew timer is cleared on every path', async () => {
+  const set = jest.spyOn(global, 'setInterval')
+  const clear = jest.spyOn(global, 'clearInterval')
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+  const { blob, run, send, container } = setup()
+  blob.append(vnetRecord(1))
+  await run() // sent and saved
+  await run() // nothing new
+  blob.append(vnetRecord(2))
+  send.mockRejectedValueOnce(new Error('api down'))
+  await expect(run()).rejects.toThrow('api down') // send failure
+  container.beforeUpload = async (_name, body) => {
+    if (body !== '{}') throw restError(503)
+  }
+  await run() // progress write failure
+
+  const created = set.mock.results.map(r => r.value)
+  const cleared = clear.mock.calls.map(c => c[0])
+  expect(created).toHaveLength(4)
+  expect(cleared).toEqual(expect.arrayContaining(created))
+  set.mockRestore()
+  clear.mockRestore()
+  warn.mockRestore()
+})
+
+test('a progress blob created and leased by a concurrent invocation (412) is waited for', async () => {
+  const { blob, sent, run, container } = setup()
+  blob.append(vnetRecord(1))
+  let first = true
+  container.beforeUpload = async (name, body) => {
+    if (body === '{}' && first) {
+      first = false
+      container.blobs.set(name, {
+        body: Buffer.from('{}'),
+        lease: { id: 'other', until: Date.now() + 30 },
+        lastModified: new Date(),
+      })
+      throw restError(412)
+    }
+  }
+
+  await expect(run()).resolves.toBe(1)
+  expect(sent).toEqual([vnetRecord(1)])
 })
 
 describe('processBlob', () => {
@@ -429,6 +525,14 @@ describe('cleanupProgress', () => {
     expect([...container.blobs.keys()]).toEqual([
       'h=2026-12-16T15/d/PT1H.json.json',
     ])
+  })
+
+  test('blobs outside an hour folder are left alone', async () => {
+    const container = new FakeContainer()
+    put(container, 'stray.json', new Date(0))
+
+    await expect(cleanupProgress(container, now)).resolves.toBe(0)
+    expect(container.blobs.size).toBe(1)
   })
 
   test('unknown-hour blobs go by last modified time', async () => {

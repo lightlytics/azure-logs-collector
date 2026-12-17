@@ -40,4 +40,4 @@ const cleanupProgress = async (containerClient, now = Date.now()) => {
   return deleted
 }
 
-module.exports = { cleanupProgress, KEEP_HOURS_AFTER_END }
+module.exports = { cleanupProgress }

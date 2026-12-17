@@ -34,6 +34,7 @@ app.storageBlob('networkTrafficCollector', {
 
     await processBlob({
       blob,
+      blobCreatedOn: context.triggerMetadata.properties?.createdOn,
       blobName,
       blobClient: containerClient.getBlockBlobClient(blobName),
       progressStore,
