@@ -1,172 +1,121 @@
-const DEFAULT_PARTITION_KEY = 'blob'
+const LEASE_SECONDS = 60
+const UNKNOWN_HOUR = 'unknown'
 
 class BlobBusyError extends Error {}
 
-class ProgressStoreUnavailableError extends Error {}
-
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-const partitionKeyOf = blobName => {
-  const day = blobName.match(/\/y=(\d{4})\/m=(\d{2})\/d=(\d{2})\//)
-  return day ? `${day[1]}-${day[2]}-${day[3]}` : DEFAULT_PARTITION_KEY
+// Flow-log paths carry their hour (.../y=2026/m=12/d=17/h=14/...), so progress
+// blobs are grouped by it and whole hours can be deleted once they are over.
+const hourPrefixOf = blobName => {
+  const h = blobName.match(/\/y=(\d{4})\/m=(\d{2})\/d=(\d{2})\/h=(\d{2})\//)
+  return h ? `h=${h[1]}-${h[2]}-${h[3]}T${h[4]}` : UNKNOWN_HOUR
 }
 
-const rowKeyOf = blobName => Buffer.from(blobName).toString('base64url')
+const progressBlobNameOf = blobName =>
+  `${hourPrefixOf(blobName)}/${blobName}.json`
 
-// One table row per flow-log blob: how many of its blocks were already sent,
-// plus a short lease so two invocations for the same blob never send the
-// same blocks. Every write is ETag-conditional.
+// One small blob per flow-log blob: how many of its records were already sent.
+// A blob lease on it keeps two invocations of the same flow-log blob from
+// sending the same records.
 class ProgressStore {
   constructor(
-    tableClient,
-    { leaseMs = 120 * 1000, maxWaitMs = 90 * 1000, pollMs = 1000 } = {},
+    containerClient,
+    { maxWaitMs = 90 * 1000, pollMs = 1000, renewMs = 20 * 1000 } = {},
   ) {
-    this.tableClient = tableClient
-    this.leaseMs = leaseMs
+    this.containerClient = containerClient
     this.maxWaitMs = maxWaitMs
     this.pollMs = pollMs
-    this.tableReady = null
+    this.renewMs = renewMs
+    this.containerReady = null
   }
 
-  async _get(partitionKey, rowKey) {
+  async _ensureContainer() {
+    if (!this.containerReady) {
+      this.containerReady = this.containerClient
+        .createIfNotExists()
+        .catch(e => {
+          this.containerReady = null
+          throw e
+        })
+    }
+    await this.containerReady
+  }
+
+  async _ensureBlob(blobClient) {
     try {
-      return await this.tableClient.getEntity(partitionKey, rowKey)
+      await blobClient.upload('{}', 2, { conditions: { ifNoneMatch: '*' } })
     } catch (e) {
-      if (e.statusCode === 404) return null
+      if (e.statusCode !== 409 && e.statusCode !== 412) throw e
+    }
+  }
+
+  async acquire(blobName) {
+    await this._ensureContainer()
+    const blobClient = this.containerClient.getBlockBlobClient(
+      progressBlobNameOf(blobName),
+    )
+    await this._ensureBlob(blobClient)
+
+    const leaseClient = blobClient.getBlobLeaseClient()
+    const deadline = Date.now() + this.maxWaitMs
+    for (;;) {
+      try {
+        await leaseClient.acquireLease(LEASE_SECONDS)
+        break
+      } catch (e) {
+        if (e.statusCode !== 409) throw e
+        if (Date.now() >= deadline) {
+          throw new BlobBusyError(
+            `blob "${blobName}" is still being sent by another invocation`,
+          )
+        }
+        await sleep(this.pollMs)
+      }
+    }
+
+    const renew = setInterval(
+      () =>
+        leaseClient
+          .renewLease()
+          .catch(e =>
+            console.warn(`could not renew the lease of "${blobName}": ${e}`),
+          ),
+      this.renewMs,
+    )
+    const lease = { blobClient, leaseClient, renew }
+    try {
+      const saved = JSON.parse((await blobClient.downloadToBuffer()).toString())
+      lease.state = Number.isInteger(saved.count) ? saved : null
+      return lease
+    } catch (e) {
+      await this.release(lease)
       throw e
     }
   }
 
-  async acquire(blobName, owner) {
+  // false when the progress could not be saved (the lease was lost)
+  async commit(lease, blobName, state) {
+    const body = JSON.stringify(state)
     try {
-      return await this._acquire(blobName, owner)
-    } catch (e) {
-      if (e instanceof BlobBusyError) throw e
-      throw new ProgressStoreUnavailableError(`${e}`, { cause: e })
-    }
-  }
-
-  async _acquire(blobName, owner) {
-    if (!this.tableReady) {
-      this.tableReady = this.tableClient.createTable().catch(e => {
-        this.tableReady = null
-        throw e
+      await lease.blobClient.upload(body, Buffer.byteLength(body), {
+        conditions: { leaseId: lease.leaseClient.leaseId },
       })
-    }
-    await this.tableReady
-
-    const partitionKey = partitionKeyOf(blobName)
-    const rowKey = rowKeyOf(blobName)
-    const deadline = Date.now() + this.maxWaitMs
-    for (;;) {
-      const now = Date.now()
-      const row = await this._get(partitionKey, rowKey)
-      // a Date: the table service rejects untyped integers above Int32
-      const lease = {
-        leaseOwner: owner,
-        leaseUntil: new Date(now + this.leaseMs),
-      }
-
-      if (!row) {
-        try {
-          const res = await this.tableClient.createEntity({
-            partitionKey,
-            rowKey,
-            blobName,
-            createdOn: '',
-            processedBlocks: 0,
-            firstBlock: '',
-            lastBlock: '',
-            ...lease,
-          })
-          return { partitionKey, rowKey, etag: res.etag, state: null }
-        } catch (e) {
-          if (e.statusCode === 409) continue
-          throw e
-        }
-      }
-
-      if (row.leaseUntil > now && row.leaseOwner !== owner) {
-        if (now >= deadline) {
-          throw new BlobBusyError(
-            `blob "${blobName}" is still being sent by invocation ${row.leaseOwner}`,
-          )
-        }
-        await sleep(this.pollMs)
-        continue
-      }
-
-      try {
-        const res = await this.tableClient.updateEntity(
-          { ...row, ...lease },
-          'Replace',
-          { etag: row.etag },
-        )
-        const state =
-          row.processedBlocks > 0 || row.firstBlock
-            ? {
-                createdOn: row.createdOn,
-                processedBlocks: row.processedBlocks,
-                firstBlock: row.firstBlock,
-                lastBlock: row.lastBlock,
-              }
-            : null
-        return { partitionKey, rowKey, etag: res.etag, state }
-      } catch (e) {
-        if (e.statusCode === 412) continue
-        throw e
-      }
-    }
-  }
-
-  // false when the progress was not saved: the lease expired and another
-  // invocation took the row, or the table could not be written (the lease
-  // is then released so the next invocation does not wait for it)
-  async commit(
-    lease,
-    blobName,
-    { createdOn, processedBlocks, firstBlock, lastBlock },
-  ) {
-    try {
-      await this.tableClient.updateEntity(
-        {
-          partitionKey: lease.partitionKey,
-          rowKey: lease.rowKey,
-          blobName,
-          createdOn,
-          processedBlocks,
-          firstBlock,
-          lastBlock,
-          leaseOwner: '',
-          leaseUntil: new Date(0),
-        },
-        'Replace',
-        { etag: lease.etag },
-      )
       return true
     } catch (e) {
-      if (e.statusCode !== 412) {
-        console.warn(`could not save the progress of "${blobName}": ${e}`)
-        await this.release(lease)
-      }
+      console.warn(`could not save the progress of "${blobName}": ${e}`)
       return false
+    } finally {
+      await this.release(lease)
     }
   }
 
   async release(lease) {
+    clearInterval(lease.renew)
     try {
-      await this.tableClient.updateEntity(
-        {
-          partitionKey: lease.partitionKey,
-          rowKey: lease.rowKey,
-          leaseOwner: '',
-          leaseUntil: new Date(0),
-        },
-        'Merge',
-        { etag: lease.etag },
-      )
+      await lease.leaseClient.releaseLease()
     } catch (e) {
-      console.warn(`could not release the lease of ${lease.rowKey}: ${e}`)
+      console.warn(`could not release the progress lease: ${e}`)
     }
   }
 }
@@ -174,5 +123,7 @@ class ProgressStore {
 module.exports = {
   ProgressStore,
   BlobBusyError,
-  ProgressStoreUnavailableError,
+  hourPrefixOf,
+  progressBlobNameOf,
+  UNKNOWN_HOUR,
 }

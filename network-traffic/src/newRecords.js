@@ -1,40 +1,7 @@
 const zlib = require('zlib')
 const { ParseFlows } = require('./flows')
 const { flowLogsBatchProto } = require('./models/protobuf/proto')
-const {
-  BlobBusyError,
-  ProgressStoreUnavailableError,
-} = require('./progressStore')
-
-// https://learn.microsoft.com/en-us/azure/network-watcher/flow-logs-read
-// A flow-log PT1H.json is a block blob: an opening block '{"records":[',
-// one block per record (",{...}" from the second one on), and a closing
-// block ']}' that Azure commits again after every appended record.
-const OPEN_BLOCK_SIZE = 12
-const CLOSE_BLOCK_SIZE = 2
-const DOWNLOAD_RETRIES = 2
-
-class UnexpectedLayoutError extends Error {}
-
-const isFlowLogLayout = blocks =>
-  blocks.length >= 2 &&
-  blocks[0].size === OPEN_BLOCK_SIZE &&
-  blocks[blocks.length - 1].size === CLOSE_BLOCK_SIZE
-
-const isStale = (state, createdOn, blocks, recordsEnd) =>
-  state.createdOn !== createdOn ||
-  state.processedBlocks > recordsEnd ||
-  state.firstBlock !== blocks[0].name ||
-  state.lastBlock !== blocks[state.processedBlocks - 1]?.name
-
-const parseRecords = buffer => {
-  const text = buffer.toString('utf8').replace(/^\s*,/, '')
-  try {
-    return JSON.parse(`[${text}]`)
-  } catch (e) {
-    throw new UnexpectedLayoutError(`new blocks are not whole records: ${e}`)
-  }
-}
+const { BlobBusyError } = require('./progressStore')
 
 const postRecords = async (httpClient, records) => {
   const flowsBatch = ParseFlows({ records })
@@ -58,112 +25,56 @@ const postRecords = async (httpClient, records) => {
   return { response, flowCount: flowsBatch.logs.length }
 }
 
-// null when the blob kept changing between the block list and the download
-const readNewRecords = async (blobName, blobClient, state) => {
-  for (let attempt = 0; ; attempt++) {
-    // a blob recreated with the same block ids is only told apart by this
-    const createdOn =
-      (await blobClient.getProperties()).createdOn?.toISOString() || ''
-    const { committedBlocks, etag } = await blobClient.getBlockList('committed')
-    const blocks = committedBlocks || []
-    if (!isFlowLogLayout(blocks)) {
-      throw new UnexpectedLayoutError(
-        `${blocks.length} blocks, first ${blocks[0]?.size} bytes, last ${blocks[blocks.length - 1]?.size} bytes`,
-      )
-    }
-
-    // block 0 is the opening block; the closing block is never processed
-    const recordsEnd = blocks.length - 1
-    let from = Math.max(1, state?.processedBlocks || 0)
-    if (state && isStale(state, createdOn, blocks, recordsEnd)) {
-      console.warn(
-        `blob "${blobName}" was recreated or truncated (saved ${state.processedBlocks} blocks, now ${recordsEnd}), sending it from the start`,
-      )
-      from = 1
-    }
-    const progress = {
-      createdOn,
-      processedBlocks: recordsEnd,
-      firstBlock: blocks[0].name,
-      lastBlock: blocks[recordsEnd - 1].name,
-    }
-    if (from >= recordsEnd) return { records: [], from, progress }
-
-    let offset = 0
-    for (let i = 0; i < from; i++) offset += blocks[i].size
-    let count = 0
-    for (let i = from; i < recordsEnd; i++) count += blocks[i].size
-
-    try {
-      const buffer = await blobClient.downloadToBuffer(offset, count, {
-        conditions: { ifMatch: etag },
-      })
-      return { records: parseRecords(buffer), from, progress }
-    } catch (e) {
-      if (e.statusCode !== 412) throw e
-      if (attempt === DOWNLOAD_RETRIES) return null
-    }
-  }
-}
-
+// https://learn.microsoft.com/en-us/azure/network-watcher/flow-logs-read
+// Azure only appends records to a PT1H.json during its hour, so the first
+// `count` records of the blob are the ones already sent.
 const sendNewRecords = async ({
+  blob,
   blobName,
   blobClient,
   progressStore,
-  owner,
   send,
 }) => {
-  const lease = await progressStore.acquire(blobName, owner)
+  const records = JSON.parse(blob.toString()).records || []
+  const createdOn =
+    (await blobClient.getProperties()).createdOn?.toISOString() || ''
+
+  const lease = await progressStore.acquire(blobName)
+  let from
   try {
-    const read = await readNewRecords(blobName, blobClient, lease.state)
-    if (!read) {
+    const saved = lease.state
+    from = saved && saved.createdOn === createdOn ? saved.count : 0
+    if (saved && from === 0 && saved.count > 0) {
       console.warn(
-        `blob "${blobName}" kept changing while it was read, leaving it to the trigger of its newer version`,
+        `blob "${blobName}" was recreated (saved ${saved.count} records), sending it from the start`,
       )
+    }
+    if (records.length <= from) {
+      console.log(`no new records in "${blobName}"`)
       await progressStore.release(lease)
       return 0
     }
-
-    const { records, from, progress } = read
-    if (records.length) await send(records)
-    else console.log(`no new records in "${blobName}"`)
-
-    const saved = await progressStore.commit(lease, blobName, progress)
-    if (!saved) {
-      console.warn(
-        `blob "${blobName}": progress not saved, another invocation may send blocks ${from}-${progress.processedBlocks - 1} again`,
-      )
-    }
-    return records.length
+    await send(records.slice(from))
   } catch (e) {
     await progressStore.release(lease)
     throw e
   }
-}
 
-const fallbackReason = async args => {
-  try {
-    await sendNewRecords(args)
-    return null
-  } catch (err) {
-    if (err instanceof UnexpectedLayoutError) {
-      return `unexpected flow-log blob layout in "${args.blobName}" (${err.message})`
-    }
-    if (err instanceof ProgressStoreUnavailableError) {
-      return `progress store unavailable for "${args.blobName}" (${err.message})`
-    }
-    throw err
+  const saved = await progressStore.commit(lease, blobName, {
+    count: records.length,
+    createdOn,
+  })
+  if (!saved) {
+    console.warn(
+      `blob "${blobName}": progress not saved, records ${from}-${records.length - 1} may be sent again`,
+    )
   }
+  return records.length - from
 }
 
-const processBlob = async ({ blob, ...args }) => {
+const processBlob = async args => {
   try {
-    const reason = await fallbackReason(args)
-    if (reason) {
-      console.warn(`${reason}, sending whole blob without saving progress`)
-      const { records } = JSON.parse(blob.toString())
-      if (records?.length) await args.send(records)
-    }
+    return await sendNewRecords(args)
   } catch (err) {
     if (err instanceof BlobBusyError) {
       console.warn(`${err.message}, will retry`)
@@ -174,9 +85,4 @@ const processBlob = async ({ blob, ...args }) => {
   }
 }
 
-module.exports = {
-  processBlob,
-  sendNewRecords,
-  postRecords,
-  UnexpectedLayoutError,
-}
+module.exports = { processBlob, sendNewRecords, postRecords }

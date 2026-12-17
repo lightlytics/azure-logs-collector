@@ -1,20 +1,20 @@
 const { app } = require('@azure/functions')
 const config = require('config')
 const { BlobServiceClient } = require('@azure/storage-blob')
-const { TableClient } = require('@azure/data-tables')
 const { RestClient } = require('../restClient')
 const { ProgressStore } = require('../progressStore')
 const { processBlob, postRecords } = require('../newRecords')
+const { cleanupProgress } = require('../progressCleanup')
 
 const container = config.get('networkTrafficBlobContainer')
-const connectionString = process.env.AzureWebJobsStorage
-const containerClient =
-  BlobServiceClient.fromConnectionString(connectionString).getContainerClient(
-    container,
-  )
-const progressStore = new ProgressStore(
-  TableClient.fromConnectionString(connectionString, 'networktrafficprogress'),
+const blobService = BlobServiceClient.fromConnectionString(
+  process.env.AzureWebJobsStorage,
 )
+const containerClient = blobService.getContainerClient(container)
+const progressContainerClient = blobService.getContainerClient(
+  config.get('networkTrafficProgressContainer'),
+)
+const progressStore = new ProgressStore(progressContainerClient)
 
 app.storageBlob('networkTrafficCollector', {
   path: `${container}/{name}`,
@@ -37,8 +37,15 @@ app.storageBlob('networkTrafficCollector', {
       blobName,
       blobClient: containerClient.getBlockBlobClient(blobName),
       progressStore,
-      owner: context.invocationId,
       send,
     })
+  },
+})
+
+app.timer('networkTrafficProgressCleanup', {
+  schedule: '0 7 * * * *',
+  handler: async (_timer, context) => {
+    const deleted = await cleanupProgress(progressContainerClient)
+    context.log(`deleted ${deleted} old progress blobs`)
   },
 })
