@@ -1,6 +1,6 @@
 {
   "name": "azure-network-logs-collector",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "",
   "scripts": {
     "copy-proto": "yes | cp -r ../../shared/protobuf ./src/models/",
@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@azure/functions": "^4.0.0",
+    "@azure/storage-blob": "^12.34.0",
     "axios": "^1.8.2",
     "config": "^3.3.10",
     "google-protobuf": "^3.21.2",
