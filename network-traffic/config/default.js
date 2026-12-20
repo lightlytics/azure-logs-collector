@@ -9,6 +9,7 @@ module.exports = {
   streamSecurityTokenHeader: 'X-Lightlytics-Token',
   isLocalMode,
   networkTrafficBlobContainer: process.env.NETWORK_TRAFFIC_CONTAINER,
+  networkTrafficProgressContainer: 'networktraffic-progress',
   // set by jest
   isTestMode: process.env.NODE_ENV === 'test',
 }

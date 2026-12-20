@@ -1,43 +1,50 @@
 const { app } = require('@azure/functions')
-const zlib = require('zlib')
 const config = require('config')
+const { BlobServiceClient } = require('@azure/storage-blob')
 const { RestClient } = require('../restClient')
-const { ParseFlows } = require('../flows')
-const { flowLogsBatchProto } = require('../models/protobuf/proto')
+const { ProgressStore } = require('../progressStore')
+const { processBlob, postRecords } = require('../newRecords')
+const { cleanupProgress } = require('../progressCleanup')
+
+const container = config.get('networkTrafficBlobContainer')
+const blobService = BlobServiceClient.fromConnectionString(
+  process.env.AzureWebJobsStorage,
+)
+const progressContainerClient = blobService.getContainerClient(
+  config.get('networkTrafficProgressContainer'),
+)
+const progressStore = new ProgressStore(progressContainerClient)
 
 app.storageBlob('networkTrafficCollector', {
-  path: `${config.get('networkTrafficBlobContainer')}/{name}`,
+  path: `${container}/{name}`,
   connection: 'AzureWebJobsStorage',
   handler: async (blob, context) => {
-    console.log(`blob: "${context.triggerMetadata.name}"`)
+    const blobName = context.triggerMetadata.name
+    console.log(`blob: "${blobName}"`)
     const httpClient = new RestClient({ apiPath: 'collection/flowlogs' })
 
-    const content = JSON.parse(blob.toString())
-    const flowsBatch = ParseFlows(content)
-
-    const err = flowLogsBatchProto.verify(flowsBatch)
-    if (err) {
-      console.error(`Error with the proto format: `, err)
-    }
-
-    const msg = flowLogsBatchProto.create(flowsBatch)
-
-    const protoBatch = Buffer.from(
-      zlib.gzipSync(Buffer.from(flowLogsBatchProto.encode(msg).finish())),
-    ).toString('base64')
-
-    try {
-      const response = await httpClient.postFlowLogsBatch(
-        protoBatch,
-        flowsBatch.accountIdString,
-        flowsBatch.logs.length,
-      )
+    const send = async records => {
+      const { response, flowCount } = await postRecords(httpClient, records)
       context.log(
-        `Sent ${flowsBatch.logs.length} flow records and got: `,
+        `Sent ${records.length} records (${flowCount} flow records) of "${blobName}" and got: `,
         response,
       )
-    } catch (err) {
-      console.error(err)
     }
+
+    await processBlob({
+      blob,
+      blobCreatedOn: context.triggerMetadata.properties?.createdOn,
+      blobName,
+      progressStore,
+      send,
+    })
+  },
+})
+
+app.timer('networkTrafficProgressCleanup', {
+  schedule: '0 7 * * * *',
+  handler: async (_timer, context) => {
+    const deleted = await cleanupProgress(progressContainerClient)
+    context.log(`deleted ${deleted} old progress blobs`)
   },
 })
