@@ -11,6 +11,7 @@ class RestClient {
       throw new Error('missing api path')
     }
     this.tokenHeader = config.get('streamSecurityTokenHeader')
+    const sourceId = config.get('sourceId')
 
     try {
       this.baseApiUrl = new URL(
@@ -27,6 +28,9 @@ class RestClient {
       headers: {
         'Content-Type': 'application/json',
         [this.tokenHeader]: config.get('apiToken'),
+        ...(sourceId && {
+          [config.get('streamSecuritySourceIdHeader')]: sourceId,
+        }),
         Accept: 'application/json;q=0.5, text/plain;q=0.1',
       },
     })
