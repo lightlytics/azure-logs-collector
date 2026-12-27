@@ -7,11 +7,14 @@ const newClient = env => {
   const saved = { ...process.env }
   delete process.env.SOURCE_ID
   Object.assign(process.env, env)
-  jest.isolateModules(() => {
-    const { RestClient } = require('./restClient')
-    client = new RestClient({ apiPath: 'collection/flowlogs' })
-  })
-  process.env = saved
+  try {
+    jest.isolateModules(() => {
+      const { RestClient } = require('./restClient')
+      client = new RestClient({ apiPath: 'collection/flowlogs' })
+    })
+  } finally {
+    process.env = saved
+  }
   return client
 }
 
@@ -42,5 +45,15 @@ describe('RestClient headers', () => {
 
     expect(sentHeaders()['X-Stream-Source-Id']).toBe('6b7f2a9c0d1e2f3a4b5c6d7e')
     expect(sentHeaders()['X-Lightlytics-Token']).toBe('token')
+  })
+
+  test('trims the source ID, so a trailing newline does not break every request', () => {
+    newClient({
+      API_URL: 'https://example.com',
+      API_TOKEN: 'token',
+      SOURCE_ID: '6b7f2a9c0d1e2f3a4b5c6d7e\n',
+    })
+
+    expect(sentHeaders()['X-Stream-Source-Id']).toBe('6b7f2a9c0d1e2f3a4b5c6d7e')
   })
 })

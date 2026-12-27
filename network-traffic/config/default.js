@@ -7,8 +7,8 @@ module.exports = {
   apiToken: process.env.API_TOKEN,
   apiVersion: process.env.API_VERISON || 'v1',
   streamSecurityTokenHeader: 'X-Lightlytics-Token',
-  // Set when Stream Security installs the collector as a log source; sent with every batch
-  sourceId: process.env.SOURCE_ID || '',
+  // Set when Stream Security installs the collector as a log source
+  sourceId: (process.env.SOURCE_ID || '').trim(),
   streamSecuritySourceIdHeader: 'X-Stream-Source-Id',
   isLocalMode,
   networkTrafficBlobContainer: process.env.NETWORK_TRAFFIC_CONTAINER,
