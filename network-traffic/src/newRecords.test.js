@@ -74,6 +74,9 @@ class FakeContainer {
     const container = this
     return {
       name,
+      async exists() {
+        return container.blobs.has(name)
+      },
       async upload(body, length, { conditions = {} } = {}) {
         if (container.beforeUpload) await container.beforeUpload(name, body)
         const current = container.blobs.get(name)
@@ -194,6 +197,52 @@ test('first invocation sends every record already in the blob', async () => {
 
   expect(sent).toEqual(records)
   expect(container.progress(blob)).toEqual({ count: 5, leased: false })
+})
+
+test('a blob of an hour that ended before readFrom is skipped and keeps no position', async () => {
+  const { blob, send, run, container } = setup()
+  blob.append(...[1, 2, 3].map(vnetRecord))
+
+  await expect(run({ readFrom: '2026-12-16T13:00:00Z' })).resolves.toBe(0)
+
+  expect(send).not.toHaveBeenCalled()
+  expect(container.progress(blob)).toBeUndefined()
+})
+
+test('a blob already being read is read on after readFrom moves past its hour', async () => {
+  const { blob, sent, run } = setup()
+  blob.append(...[1, 2, 3].map(vnetRecord))
+  await run()
+  const late = [4, 5].map(vnetRecord)
+  blob.append(...late)
+  sent.length = 0
+
+  await expect(run({ readFrom: '2026-12-16T13:05:00Z' })).resolves.toBe(2)
+
+  expect(sent).toEqual(late)
+})
+
+test('a readFrom with an offset is the same instant in UTC', async () => {
+  const { blob, run } = setup()
+  blob.append(...[1, 2, 3].map(vnetRecord))
+
+  await expect(run({ readFrom: '2026-12-16T15:00:00+02:00' })).resolves.toBe(0)
+  await expect(run({ readFrom: '2026-12-16T14:59:59+02:00' })).resolves.toBe(3)
+})
+
+test.each([
+  ['the hour readFrom falls in', BLOB, '2026-12-16T12:30:00Z'],
+  ['a blob outside an hour folder', 'insights-logs/other/PT1H.json', '2030-01-01T00:00:00Z'],
+  ['an unreadable readFrom', BLOB, 'soon'],
+  ['no readFrom', BLOB, ''],
+])('%s is sent whole', async (_, blobName, readFrom) => {
+  const { blob, sent, run } = setup()
+  const records = [1, 2, 3].map(vnetRecord)
+  blob.append(...records)
+
+  await expect(run({ blobName, readFrom })).resolves.toBe(3)
+
+  expect(sent).toEqual(records)
 })
 
 test('next invocation sends only the records appended since', async () => {
