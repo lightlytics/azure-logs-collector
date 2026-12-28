@@ -37,6 +37,7 @@ app.storageBlob('networkTrafficCollector', {
       blobName,
       progressStore,
       send,
+      readFrom: config.get('readFrom'),
     })
   },
 })

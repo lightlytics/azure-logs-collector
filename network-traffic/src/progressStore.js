@@ -11,8 +11,11 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 // blobs are grouped by it and whole hours can be deleted once they are over.
 // The name is a hash of the blob and its creation time: one position per
 // blob generation, and a flow-log name can never address another blob.
+const hourOf = blobName =>
+  blobName.match(/\/y=(\d{4})\/m=(\d{2})\/d=(\d{2})\/h=(\d{2})\//)
+
 const progressBlobNameOf = (blobName, createdOn) => {
-  const h = blobName.match(/\/y=(\d{4})\/m=(\d{2})\/d=(\d{2})\/h=(\d{2})\//)
+  const h = hourOf(blobName)
   const hour = h ? `h=${h[1]}-${h[2]}-${h[3]}T${h[4]}` : UNKNOWN_HOUR
   const id = crypto
     .createHash('sha256')
@@ -133,5 +136,6 @@ module.exports = {
   ProgressStore,
   BlobBusyError,
   progressBlobNameOf,
+  hourOf,
   UNKNOWN_HOUR,
 }

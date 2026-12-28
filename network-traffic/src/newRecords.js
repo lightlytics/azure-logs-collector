@@ -1,7 +1,16 @@
 const zlib = require('zlib')
 const { ParseFlows } = require('./flows')
 const { flowLogsBatchProto } = require('./models/protobuf/proto')
-const { BlobBusyError } = require('./progressStore')
+const { BlobBusyError, hourOf } = require('./progressStore')
+
+const HOUR_MS = 60 * 60 * 1000
+
+// A blob of an hour that ended before `readFrom` holds only earlier records
+const endedBefore = (blobName, readFrom) => {
+  const h = hourOf(blobName)
+  const hourEnd = h && Date.UTC(+h[1], +h[2] - 1, +h[3], +h[4]) + HOUR_MS
+  return Boolean(h) && hourEnd <= Date.parse(readFrom)
+}
 
 const postRecords = async (httpClient, records) => {
   const flowsBatch = ParseFlows({ records })
@@ -35,7 +44,12 @@ const sendNewRecords = async ({
   blobName,
   progressStore,
   send,
+  readFrom = '',
 }) => {
+  if (readFrom && endedBefore(blobName, readFrom)) {
+    console.log(`"${blobName}" ended before ${readFrom}, skipped`)
+    return 0
+  }
   const records = JSON.parse(blob.toString()).records || []
   const createdOn = blobCreatedOn ? new Date(blobCreatedOn).toISOString() : ''
 
