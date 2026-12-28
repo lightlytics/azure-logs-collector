@@ -42,6 +42,13 @@ class ProgressStore {
     this.containerReady = null
   }
 
+  // Whether a position was ever saved for this blob generation
+  async has(blobName, createdOn) {
+    return this.containerClient
+      .getBlockBlobClient(progressBlobNameOf(blobName, createdOn))
+      .exists()
+  }
+
   async _create(blobClient) {
     if (!this.containerReady) {
       this.containerReady = this.containerClient

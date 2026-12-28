@@ -46,12 +46,18 @@ const sendNewRecords = async ({
   send,
   readFrom = '',
 }) => {
-  if (readFrom && endedBefore(blobName, readFrom)) {
+  const createdOn = blobCreatedOn ? new Date(blobCreatedOn).toISOString() : ''
+  // A blob already being read is read on: a redeploy moves READ_FROM, and
+  // Azure can append to an hour after it ends
+  if (
+    readFrom &&
+    endedBefore(blobName, readFrom) &&
+    !(await progressStore.has(blobName, createdOn))
+  ) {
     console.log(`"${blobName}" ended before ${readFrom}, skipped`)
     return 0
   }
   const records = JSON.parse(blob.toString()).records || []
-  const createdOn = blobCreatedOn ? new Date(blobCreatedOn).toISOString() : ''
 
   const lease = await progressStore.acquire(blobName, createdOn)
   const from = lease.state?.count ?? 0

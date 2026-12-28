@@ -74,6 +74,9 @@ class FakeContainer {
     const container = this
     return {
       name,
+      async exists() {
+        return container.blobs.has(name)
+      },
       async upload(body, length, { conditions = {} } = {}) {
         if (container.beforeUpload) await container.beforeUpload(name, body)
         const current = container.blobs.get(name)
@@ -204,6 +207,27 @@ test('a blob of an hour that ended before readFrom is skipped and keeps no posit
 
   expect(send).not.toHaveBeenCalled()
   expect(container.progress(blob)).toBeUndefined()
+})
+
+test('a blob already being read is read on after readFrom moves past its hour', async () => {
+  const { blob, sent, run } = setup()
+  blob.append(...[1, 2, 3].map(vnetRecord))
+  await run()
+  const late = [4, 5].map(vnetRecord)
+  blob.append(...late)
+  sent.length = 0
+
+  await expect(run({ readFrom: '2026-12-16T13:05:00Z' })).resolves.toBe(2)
+
+  expect(sent).toEqual(late)
+})
+
+test('a readFrom with an offset is the same instant in UTC', async () => {
+  const { blob, run } = setup()
+  blob.append(...[1, 2, 3].map(vnetRecord))
+
+  await expect(run({ readFrom: '2026-12-16T15:00:00+02:00' })).resolves.toBe(0)
+  await expect(run({ readFrom: '2026-12-16T14:59:59+02:00' })).resolves.toBe(3)
 })
 
 test.each([

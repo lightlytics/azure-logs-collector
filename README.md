@@ -13,7 +13,7 @@ able to collect Flow logs from:
 - [Network Security Group (NSG)](https://learn.microsoft.com/en-us/azure/network-watcher/network-watcher-nsg-flow-logging-overview)
 - [Virtual Network (VNET)](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-overview)
 
-An optional `SOURCE_ID` app setting is sent with every batch as the `X-Stream-Source-Id` header; Stream Security sets it when it installs the collector as a log source. With it, Stream Security sets `READ_FROM` to the install time: blobs of hours that ended before it aren't read.
+An optional `SOURCE_ID` app setting is sent with every batch as the `X-Stream-Source-Id` header; Stream Security sets it when it installs the collector as a log source. With it, Stream Security sets `READ_FROM` to the install time, an ISO 8601 time with `Z` or an offset: blobs of hours that ended before it aren't read, unless the function already started reading them.
 
 Flow-log blobs are appended to all hour long, so the function sends only the records appended since its last run. For each flow-log blob it keeps how many records were already sent in a small blob of the `networktraffic-progress` container, in the same storage account and through the same Blob endpoint it reads the flow logs from. A timer in the same function app deletes the progress of each hour 3 hours after that hour ends.
 
